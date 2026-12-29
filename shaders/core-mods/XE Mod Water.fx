@@ -110,11 +110,11 @@ void addLongSwell(float2 xy, float warp, inout float h, inout float2 slope)
     float s, c;
     sincos(swellPhase(xy, warp), s, c);
     float b = saturate(0.5 + 0.5 * s);
-    h += 0.50 * (2 * pow(b, crestSharpness) - 0.65);
-    slope += swellDir * (0.50 * 0.08 * pow(b, 0.6) * c);
+    h += 0.64 * (2 * pow(b, crestSharpness) - 0.65);
+    slope += swellDir * (0.64 * 0.08 * pow(b, 0.6) * c);
 
-    addWave(xy, normalize(swellDir + 0.16 * swellSide), 0.66 * swellLength, 0.28, 0.35 * warp, h, slope);
-    addWave(xy, normalize(swellDir - 0.22 * swellSide), 0.41 * swellLength, 0.12, 0.6 * warp, h, slope);
+    addWave(xy, normalize(swellDir + 0.16 * swellSide), 0.66 * swellLength, 0.14, 0.35 * warp, h, slope);
+    addWave(xy, normalize(swellDir - 0.22 * swellSide), 0.41 * swellLength, 0.06, 0.6 * warp, h, slope);
 }
 
 //------------------------------------------------------------
@@ -133,22 +133,28 @@ float shoreNumber(float x)
     return shoreTexel(x) + 256 * shoreTexel(x + 1);
 }
 
+static float3 shoreLayout = float3(5, 6, 256); // tiles across, tiles down, tile size
+
 // xy: world origin of the map, zw: its size. All zero when there is no map.
 float4 shorePlace()
 {
     float4 place = 0;
-    if(shoreTexel(0) == 173 && shoreTexel(1) == 83)
+    if(shoreTexel(0) == 173 && shoreTexel(1) == 84)
+    {
+        shoreLayout = float3(shoreTexel(10), shoreTexel(11), 256 * shoreTexel(12));
         place = 8192 * float4(shoreNumber(2) - 32768, shoreNumber(4) - 32768, shoreNumber(6), shoreNumber(8));
+    }
     return place;
 }
 
-// The map is stored as 5 x 6 tiles, one per texture slice, each with a one pixel border
+// The map is stored as tiles, one per texture slice, each with a one pixel border
 float shoreValue(float2 xy, float4 place)
 {
-    float2 p = saturate((xy - place.xy) / max(place.zw, 1)) * float2(1270, 1524);
-    float2 tile = min(floor(p / 254), float2(4, 5));
-    float2 tc = (p - tile * 254 + 1) / 256;
-    float slice = tile.y * 5 + tile.x;
+    float inner = shoreLayout.z - 2;
+    float2 p = saturate((xy - place.xy) / max(place.zw, 1)) * shoreLayout.xy * inner;
+    float2 tile = min(floor(p / inner), shoreLayout.xy - 1);
+    float2 tc = (p - tile * inner + 1) / shoreLayout.z;
+    float slice = tile.y * shoreLayout.x + tile.x;
     return 255 * tex3Dlod(sampWater3d, float4(tc, (slice + 0.5) / 32, 0)).a;
 }
 
@@ -353,15 +359,6 @@ WaterVertOut WaterVS (in float4 pos : POSITION)
     return OUT;
 }
 
-// Height of the long waves alone, the same shape the surface mesh is moved by
-float longHeight(float2 xy, Coast coast, float warp, float ahead)
-{
-    float h = 0;
-    float2 slope = 0;
-    addSeaWaves(xy, coast, warp, ahead, h, slope);
-    return h;
-}
-
 // Swell slope and height for per-pixel shading. longSlope carries further than the chop.
 void getSwell(float2 xy, float dist, Coast coast, out float h, out float2 slope, out float2 longSlope, out float warp)
 {
@@ -387,6 +384,26 @@ void getSwell(float2 xy, float dist, Coast coast, out float h, out float2 slope,
 #endif
 
     slope = longSlope + chop;
+}
+
+// Fine grained noise for foam, worked out here as no texture has this detail
+float foamNoise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = p - i;
+    f = f * f * (3 - 2 * f);
+    i -= 289 * floor(i / 289);
+    float4 x = i.x + float4(0, 1, 0, 1);
+    float4 a = fmod((x * 34 + 1) * x, 289) + i.y + float4(0, 0, 1, 1);
+    float4 h = fmod((a * 34 + 1) * a, 289) / 289;
+    return lerp(lerp(h.x, h.y, f.x), lerp(h.z, h.w, f.x), f.y);
+}
+
+// Noise at a given feature size, rotated to hide its grid, fading out before it can shimmer
+float foamOctave(float2 xy, float size, float2 turn, float pixel)
+{
+    float2 q = float2(dot(xy, turn), dot(xy, float2(-turn.y, turn.x))) / size;
+    return lerp(foamNoise(q), 0.5, saturate(1.5 * pixel / size - 0.5));
 }
 
 float4 WaterPS(in WaterVertOut IN): COLOR0
@@ -466,10 +483,12 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float3 behind = tex2Dproj(sampRefract, IN.screenpos).rgb;
     result = lerp(behind, result, smoothstep(0, 7, vdepth));
 
-    // Foam: a lacy pattern from two drifting layers
-    float lace = tex3D(sampWater3d, float3((IN.pos.xy + 9 * time) / 260, 0.12 * time)).b
-               + tex3D(sampWater3d, float3((IN.pos.xy - 7 * time) / 105, 0.17 * time)).b;
-    lace = saturate(1.6 * lace);
+    // Foam grain: clumps, thin webbing between bubbles, and fine speckle
+    float pixel = length(fwidth(IN.pos.xy));
+    float webbing = 1 - abs(2 * foamOctave(IN.pos.xy - float2(7, -4) * time, 19, float2(0.825, 0.565), pixel) - 1);
+    float grain = 0.42 * foamOctave(IN.pos.xy + float2(5, 3) * time, 62, float2(1, 0), pixel)
+                + 0.36 * webbing
+                + 0.22 * foamOctave(IN.pos.xy + float2(3, -6) * time, 8, float2(0.454, 0.891), pixel);
     float patchy = saturate((noiseAt(float3(IN.pos.xy / 700, 0.05 * time)) - 0.3) / 0.3);
 
 
@@ -484,61 +503,55 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float front = lerp(45, 2, smoothstep(0, 0.35, surge));
     float sheet = smoothstep(front - 2, front + 1, vdepth) * (1 - smoothstep(front + 4, front + 34, vdepth));
     float life = smoothstep(0, 0.06, surge) * pow(1 - saturate(surge / 0.75), 1.5);
-    float holes = smoothstep(0.8 * surge, 0.8 * surge + 0.35, lace + 0.15);
+    float holes = smoothstep(0.8 * surge, 0.8 * surge + 0.35, grain + 0.1);
     float swash = swashFoam * sheet * life * holes * (1 - smoothstep(breakerDepth, 1.5 * breakerDepth, vdepth));
 
-    foam = (swash + shoreFoam * wash * lace) * beach * smoothstep(0, 1.5, vdepth);
+    foam = (swash + shoreFoam * wash * grain) * beach * smoothstep(0, 1.5, vdepth);
 
     // Relief that still reads under flat light
     result *= 1 + swellContrast * clamp(swellHeight, -1, 1) * fog.a;
 
-    // Foam on the ridges of the summed swell. The ridge is found from the height a little
-    // before and after this point along the direction of travel.
-    float step_ = 150;
-    float hBack = longHeight(IN.pos.xy, coast, warp, -step_);
-    float hHere = longHeight(IN.pos.xy, coast, warp, 0);
-    float hFront = longHeight(IN.pos.xy, coast, warp, step_);
-    float rise = (hFront - hBack) / (2 * step_);
-    float curve = (hFront - 2 * hHere + hBack) / (step_ * step_);
+    // The crest line comes straight from the timing of whichever wave is in charge, so it is
+    // continuous. Distance behind it is in world units, negative in front.
+    bool shoreward = coast.nearness > 0.5;
+    float waveLength = shoreward ? shoreWaveLength : swellLength;
+    float crestPhase = shoreward ? shorePhase(coast.d, warp) : swellPhase(IN.pos.xy, warp);
+    float fromCrest = (frac((1.5707963 - crestPhase) / 6.2831853 + 0.2) - 0.2) * waveLength;
 
-    // Distance behind the ridge in world units, negative in front of it
-    float fromRidge = clamp(-rise / min(curve, -2e-7), -2000, 2000);
-    float ridge = saturate(-curve / 7e-7) * smoothstep(0.0, 0.4, hHere);
+    // Fade out where swell and shore waves cross over, as neither line is true there
+    float settled = smoothstep(0.1, 0.6, abs(2 * coast.nearness - 1));
 
     // Long unbroken stretches, chosen mostly along the crest
-    bool shoreward = coast.nearness > 0.5;
     float2 alongCrest = shoreward ? IN.pos.xy / 4000 : float2(dot(IN.pos.xy, swellDir) / 9000, dot(IN.pos.xy, swellSide) / 2600);
-    float stretches = smoothstep(0.24, 0.5, noiseAt(float3(alongCrest, 0.008 * time)));
+    float stretches = smoothstep(0.2, 0.36, noiseAt(float3(alongCrest, 0.008 * time)));
 
-    // Texture measured from the ridge, so it travels with the wave
-    float2 side = shoreward ? float2(0.707, -0.707) : swellSide;
-    float2 rideUv = float2(fromRidge / 420, dot(IN.pos.xy, side) / 230);
-    float rideLace = saturate(1.6 * (tex3D(sampWater3d, float3(rideUv, 0.035 * time)).b
-                                   + tex3D(sampWater3d, float3(rideUv * 2.3, 0.05 * time)).b));
-
-    // Soft falloff on both sides of the ridge, with a short hazy trail behind
-    float softness = max(25, 0.006 * dist);
+    // A ragged, solid lip that breaks up into bubbly webbing behind the crest
+    float edge = fromCrest + 110 * (foamOctave(IN.pos.xy, 150, float2(0.6, 0.8), pixel) - 0.5)
+                           + 45 * (foamOctave(IN.pos.xy + 8 * time, 47, float2(0.96, 0.28), pixel) - 0.5);
+    float softness = 0.006 * dist;
     float trailWidth = 0.1 * trailLength * lerp(swellLength, shoreWaveLength, coast.nearness) * (1 + 0.5 * patchy) + softness;
-    float spread = fromRidge / (fromRidge < 0 ? 45 + softness : 90 + softness);
+    float spread = edge / ((edge < 0 ? 22 : 75) + softness);
     float lip = exp(-spread * spread);
-    float fading = exp(-max(fromRidge, 0) / trailWidth) * smoothstep(-40, 60, fromRidge);
-    float haze = smoothstep(0, 0.9, rideLace + 0.15);
+    float fading = exp(-max(edge, 0) / trailWidth) * smoothstep(-10, 50, edge);
 
-    float crestAmount = max(lip * (0.75 + 0.25 * rideLace), 0.45 * fading * haze);
-    crestAmount *= swellFoam * ridge * stretches * coast.open * smoothstep(3, 50, vdepth);
-    float crestFace = smoothstep(-260, -90, fromRidge) * (1 - smoothstep(-2 * softness - 20, 0, fromRidge));
-    crestFace *= ridge * stretches * coast.open * smoothstep(3, 50, vdepth);
+    float density = saturate(max(lip, 0.62 * fading * (0.5 + patchy)));
+    density *= saturate(swellFoam / 0.6 * stretches * settled * coast.open * smoothstep(3, 50, vdepth));
+    float cover = smoothstep(0.9 - density, 1.32 - density, grain) * smoothstep(0.02, 0.2, density);
+    float crestAmount = 0.9 * saturate(cover * (0.5 + 0.42 * density) + 0.12 * density) * saturate(swellFoam / 0.6);
+    float crestFace = smoothstep(-260, -90, edge) * (1 - smoothstep(-2 * softness - 20, 0, edge));
+    crestFace *= stretches * settled * coast.open * smoothstep(3, 50, vdepth);
 #ifdef DYNAMIC_RIPPLES
     crestAmount *= saturate(waveHeight / 8);
     crestFace *= saturate(waveHeight / 8);
 #endif
-    foam += 0.75 * saturate(1.2 * crestAmount);
+    foam += crestAmount;
 
     // Shade the water just in front of the lip to show the wave's shape
     result *= 1 - 0.3 * faceShadow * crestFace * fog.a;
 
     // Foam is lit by the scene, so it stays dim at night
     float3 foamColor = fogApply(saturate(0.8 * sunAmb + 0.5 * sunColAdjusted + 0.15 * skyCol), fog);
+    foamColor *= 0.86 + 0.22 * foamOctave(IN.pos.xy, 26, float2(-0.416, 0.909), pixel); // uneven thickness
     result = lerp(result, foamColor, saturate(foam) * saturate(1 - (dist - 12000) / 8000) * fog.a);
 
     return float4(result, 1);
