@@ -14,24 +14,26 @@ sampler sampRefract = sampler_state { texture = <tex2>; minfilter = linear; magf
 // Tweakables
 
 static const float3 waterTint = float3(1, 1, 1);  // multiplies the stock water colour
-static const float waveScale = 1.2;       // swell height, 0 to 1.2
-static const float waveDetail = 0.8;      // small ripple strength
+static const float waveScale = 1.0;       // swell height, 0 to 1.2
+static const float waveDetail = 0.6;      // small ripple strength
 static const float2 swellDir = float2(0.80, 0.60);  // direction the swell travels (east, north), unit length
 static const float swellLength = 5200;    // distance between the main crests
 static const float swellSpeed = 0.45;     // 1 is real deep water speed, lower is lazier. Match it in XE Mod Caustics.fx
-static const float swellShading = 3.0;    // how strongly the long waves show in reflectionsz
+static const float swellShading = 3.0;    // how strongly the long waves show in reflections
 static const float swellLift = 2.5;       // height of the moving surface, relative to the MGE wave height
-static const float swellContrast = 0.16;  // darker troughs and lighter crests, 0 disables
+static const float swellContrast = 0.14;  // darker troughs and lighter crests, 0 disables
 static const float faceShadow = 0.35;     // dark wave face in front of each crest, 0 disables
 static const float breakerDepth = 260;    // water depth (units) that counts as shore
-static const float crestSharpness = 2.5;  // 1.6 is rounded, higher gives pointed crests and wide troughs
-static const float swellFoam = 0.7;       // foam on open-water swell crests, 0 disables
-static const float trailLength = 0.32;    // how far foam trails behind a crest, in wavelengths
+static const float crestSharpness = 2.3;  // 1.6 is rounded, higher gives pointed crests and wide troughs
+static const float swellFoam = 0.6;       // foam on open-water swell crests, 0 disables
+static const float trailLength = 0.28;    // how far foam trails behind a crest, in wavelengths
 static const float swashFoam = 0.8;       // pulsing foam that rushes up the shore, 0 disables
-static const float crestGlow = 1.1;       // light through wave crests, 0 disables
-static const float glitter = 0.9;         // sun sparkle strength
-static const float depthGrade = 0.6;      // clearer shallows and deeper blue water, 0 is stock colour
-static const float shoreProbe = 350;      // distance checked around a pixel to tell coasts from objects
+static const float crestGlow = 1.0;       // light through wave crests, 0 disables
+static const float glitter = 1.0;         // sun sparkle strength
+static const float depthGrade = 0.5;      // clearer shallows and deeper blue water, 0 is stock colour
+static const float shoreRange = 6000;     // distance from the coast where waves start turning toward it
+static const float shoreWaveLength = 1800; // distance between crests near the coast
+static const float inlandWaves = 0.08;    // wave size left on lakes and rivers
 static const float shoreFoam = 0.0;       // constant waterline foam, also rings rocks and roots in shallows
 static const float3 clarity = float3(650, 900, 850); // how far red, green, blue light travels
 
@@ -79,10 +81,18 @@ void addWave(float2 xy, float2 dir, float len, float weight, float warp, inout f
     slope += dir * (weight * 0.08 * pow(b, 0.6) * c);
 }
 
+// Low frequency noise. The alpha channel holds the shore map, so this reads blue
+// and reshapes it to the spread the alpha noise had.
+float noiseAt(float3 uvw)
+{
+    float b = tex3Dlod(sampWater3d, float4(uvw, 0)).b;
+    return 0.31 + 0.27 * sqrt(saturate((b - 0.04) / 0.44));
+}
+
 // Low frequency noise that bends the wave fronts so they don't repeat
 float waveWarp(float2 xy)
 {
-    return 9 * tex3Dlod(sampWater3d, float4(xy / 9000, 0.02 * time, 0)).a;
+    return 9 * noiseAt(float3(xy / 9000, 0.02 * time));
 }
 
 static const float2 swellSide = float2(-swellDir.y, swellDir.x);
@@ -105,6 +115,101 @@ void addLongSwell(float2 xy, float warp, inout float h, inout float2 slope)
 
     addWave(xy, normalize(swellDir + 0.16 * swellSide), 0.66 * swellLength, 0.28, 0.35 * warp, h, slope);
     addWave(xy, normalize(swellDir - 0.22 * swellSide), 0.41 * swellLength, 0.12, 0.6 * warp, h, slope);
+}
+
+//------------------------------------------------------------
+// Shore map, baked by the Shore Map Lua mod into the alpha channel of water_NRM.dds.
+// Without it, everything below behaves as open sea.
+
+#define SHORE_WAVES
+
+float shoreTexel(float x)
+{
+    return floor(255 * tex3Dlod(sampWater3d, float4((x + 0.5) / 256, 0.5 / 256, 31.5 / 32, 0)).a + 0.5);
+}
+
+float shoreNumber(float x)
+{
+    return shoreTexel(x) + 256 * shoreTexel(x + 1);
+}
+
+// xy: world origin of the map, zw: its size. All zero when there is no map.
+float4 shorePlace()
+{
+    float4 place = 0;
+    if(shoreTexel(0) == 173 && shoreTexel(1) == 83)
+        place = 8192 * float4(shoreNumber(2) - 32768, shoreNumber(4) - 32768, shoreNumber(6), shoreNumber(8));
+    return place;
+}
+
+// The map is stored as 5 x 6 tiles, one per texture slice, each with a one pixel border
+float shoreValue(float2 xy, float4 place)
+{
+    float2 p = saturate((xy - place.xy) / max(place.zw, 1)) * float2(1270, 1524);
+    float2 tile = min(floor(p / 254), float2(4, 5));
+    float2 tc = (p - tile * 254 + 1) / 256;
+    float slice = tile.y * 5 + tile.x;
+    return 255 * tex3Dlod(sampWater3d, float4(tc, (slice + 0.5) / 32, 0)).a;
+}
+
+struct Coast
+{
+    float open;     // 1 on the sea, 0 on lakes, rivers and land
+    float d;        // distance to the coast
+    float2 dir;     // direction toward the coast
+    float nearness; // how far the shore waves have taken over from the swell
+};
+
+Coast readCoast(float2 xy, float4 place)
+{
+    Coast c;
+    c.open = 1;
+    c.d = 100000;
+    c.dir = swellDir;
+    c.nearness = 0;
+
+    if(place.z > 0)
+    {
+        float v = shoreValue(xy, place);
+        float2 grad = float2(shoreValue(xy + float2(600, 0), place), shoreValue(xy + float2(0, 600), place)) - v;
+        c.open = smoothstep(6, 30, v);
+        c.d = 40 * max(v - 32, 0);
+        c.dir = -grad / max(length(grad), 0.5);
+        c.nearness = c.open * (1 - smoothstep(0.35 * shoreRange, shoreRange, c.d));
+    }
+
+    return c;
+}
+
+// Phase of the waves that run in toward the coast, d being the distance to it
+float shorePhase(float d, float warp)
+{
+    float k = 6.2831853 / shoreWaveLength;
+    return -k * d - sqrt(690 * k) * swellSpeed * time + 0.35 * warp;
+}
+
+// Phase used by everything that happens at the waterline
+float edgePhase(float2 xy, Coast c, float warp)
+{
+    return c.nearness > 0.5 ? shorePhase(c.d, warp) : swellPhase(xy, warp);
+}
+
+// Open sea swell blending into shore waves. ahead moves the sample along the direction of travel.
+void addSeaWaves(float2 xy, Coast c, float warp, float ahead, inout float h, inout float2 slope)
+{
+    float openH = 0;
+    float2 openSlope = 0;
+    addLongSwell(xy + ahead * swellDir, warp, openH, openSlope);
+
+    float s, co;
+    sincos(shorePhase(c.d - ahead, warp), s, co);
+    float b = saturate(0.5 + 0.5 * s);
+    float shoreH = 0.75 * (2 * pow(b, crestSharpness) - 0.65);
+    float2 shoreSlope = c.dir * (0.75 * 0.08 * pow(b, 0.6) * co);
+
+    float size = lerp(inlandWaves, 1, c.open);
+    h += size * lerp(openH, shoreH, c.nearness);
+    slope += size * lerp(openSlope, shoreSlope, c.nearness);
 }
 
 #ifdef SEWER_WAVES
@@ -220,14 +325,18 @@ WaterVertOut WaterVS (in float4 pos : POSITION)
     // Only the long waves move geometry; the mesh is too coarse for short ones
     float2 slope = 0;
     float warp = waveWarp(OUT.pos.xy);
-    addLongSwell(OUT.pos.xy, warp, lift, slope);
-    addWave(OUT.pos.xy, float2(0.45, 0.89), 730, 0.04, 2.3 * warp, lift, slope);
+    Coast coast = readCoast(OUT.pos.xy, shorePlace());
+    addSeaWaves(OUT.pos.xy, coast, warp, 0, lift, slope);
+    float chopHeight = 0;
+    addWave(OUT.pos.xy, float2(0.45, 0.89), 730, 0.04, 2.3 * warp, chopHeight, slope);
+    lift += chopHeight * coast.open;
 
     // Flatten far away, and when the camera is close to the surface so it can't see under
     float dist = length(eyePos.xyz - OUT.pos.xyz);
     float amplitude = min(0.5 * waveHeight * min(waveScale, 1.2) * swellLift, 70);
     float cameraRoom = saturate((abs(eyePos.z - waterLevel) - 8) / max(40, 1.6 * amplitude));
     float fade = saturate(1 - dist/9000) * saturate(dist/200) * cameraRoom;
+    fade *= lerp(0.5, 1, saturate(coast.d / 600)); // gentler right at the beach
     lift *= amplitude * fade;
     OUT.pos.z += lift;
 #else
@@ -245,29 +354,29 @@ WaterVertOut WaterVS (in float4 pos : POSITION)
 }
 
 // Height of the long waves alone, the same shape the surface mesh is moved by
-float longHeight(float2 xy, float warp)
+float longHeight(float2 xy, Coast coast, float warp, float ahead)
 {
     float h = 0;
     float2 slope = 0;
-    addLongSwell(xy, warp, h, slope);
+    addSeaWaves(xy, coast, warp, ahead, h, slope);
     return h;
 }
 
 // Swell slope and height for per-pixel shading. longSlope carries further than the chop.
-void getSwell(float2 xy, float dist, out float h, out float2 slope, out float2 longSlope, out float warp)
+void getSwell(float2 xy, float dist, Coast coast, out float h, out float2 slope, out float2 longSlope, out float warp)
 {
     h = 0;
     longSlope = 0;
     float2 chop = 0;
     warp = waveWarp(xy);
-    addLongSwell(xy, warp, h, longSlope);
+    addSeaWaves(xy, coast, warp, 0, h, longSlope);
     addWave(xy, float2(0.45, 0.89), 730, 0.06, 2.3 * warp, h, chop);
     addWave(xy, float2(0.93, -0.37), 410, 0.04, 3.1 * warp, h, chop);
 
     // Calm in the distance to avoid shimmer
     float wind = lerp(0.8, 1.2, seaState);
     longSlope *= swellShading * wind * saturate(1 - dist / 40000);
-    chop *= wind * saturate(1 - dist / 10000);
+    chop *= wind * saturate(1 - dist / 10000) * lerp(0.35, 1, coast.open);
 
 #ifdef DYNAMIC_RIPPLES
     // No shaded swell or whitecaps where the wave height is zero, such as interiors
@@ -280,53 +389,6 @@ void getSwell(float2 xy, float dist, out float h, out float2 slope, out float2 l
     slope = longSlope + chop;
 }
 
-// Depth of the bed straight below a point of the surface. The depth buffer is looked up
-// where that bed point appears on screen, so the result holds still as the camera moves.
-// Falls back to the last estimate where the point is off screen or hidden.
-float probeDepth(float2 xy, float surfaceZ, float estimate)
-{
-    float depth = estimate;
-
-    [loop] for(int i = 0; i < 3; i++)
-    {
-        float3 bed = float3(xy, surfaceZ - depth);
-        float4 clipPos = mul(mul(float4(bed, 1), view), proj);
-        float4 scr = toScreen(clipPos);
-        float2 uv = scr.xy / max(scr.w, 1);
-        float scene = tex2Dlod(sampDepth, float4(uv, 0, 0)).r;
-        float hitZ = eyePos.z + scene / max(clipPos.w, 1) * (bed.z - eyePos.z);
-        float found = surfaceZ - hitZ;
-
-        bool usable = clipPos.w > 1 && all(saturate(uv) == uv) && found >= 0;
-        if(usable)
-            depth = lerp(depth, min(found, 2000), 0.7);
-    }
-
-    return depth;
-}
-
-// x: 1 on a coast, 0 around isolated objects. y: 1 where the swell runs into the shallows.
-// z: bed depth averaged around the point, so weeds and stones don't stand out.
-float3 shoreShape(float3 pos, float vdepth)
-{
-    float4 d = float4(
-        probeDepth(pos.xy + shoreProbe * swellDir, pos.z, vdepth),
-        probeDepth(pos.xy - shoreProbe * swellDir, pos.z, vdepth),
-        probeDepth(pos.xy + shoreProbe * swellSide, pos.z, vdepth),
-        probeDepth(pos.xy - shoreProbe * swellSide, pos.z, vdepth));
-
-    // A post or small rock has deep water on all sides, a coast does not
-    float4 shallow = 1 - smoothstep(breakerDepth, 1.5 * breakerDepth, d);
-    float coast = saturate(dot(shallow, 1) - 1);
-
-    // Shallower ahead of the wave than behind it
-    float facing = smoothstep(-0.1, 0.25, (d.y - d.x) / breakerDepth);
-
-    float average = 0.5 * vdepth + 0.5 * dot(min(d, 2 * breakerDepth), 0.25);
-
-    return float3(coast, facing, average);
-}
-
 float4 WaterPS(in WaterVertOut IN): COLOR0
 {
     float3 EyeVec = IN.pos.xyz - eyePos.xyz;
@@ -334,6 +396,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     EyeVec /= dist;
 
     float sewer = getSewerWaves(IN.pos.xy, dist);
+    float4 place = shorePlace();
 
     float4 fog = fogColourWater(EyeVec, dist);
     float3 depthColor = fogApply(depthBaseColor, fog);
@@ -341,7 +404,8 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float swellHeight;
     float2 swellSlope, longSlope;
     float warp;
-    getSwell(IN.pos.xy, dist, swellHeight, swellSlope, longSlope, warp);
+    Coast coast = readCoast(IN.pos.xy, place);
+    getSwell(IN.pos.xy, dist, coast, swellHeight, swellSlope, longSlope, warp);
     float3 normal = getFinalWaterNormal(IN.pos.xy, dist, swellSlope, sewer);
 
     float2 reffactor = (windFactor * dist + 0.1) * normal.xy;
@@ -406,29 +470,24 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float lace = tex3D(sampWater3d, float3((IN.pos.xy + 9 * time) / 260, 0.12 * time)).b
                + tex3D(sampWater3d, float3((IN.pos.xy - 7 * time) / 105, 0.17 * time)).b;
     lace = saturate(1.6 * lace);
-    float patchy = saturate((tex3D(sampWater3d, float3(IN.pos.xy / 700, 0.05 * time)).a - 0.3) / 0.3);
+    float patchy = saturate((noiseAt(float3(IN.pos.xy / 700, 0.05 * time)) - 0.3) / 0.3);
 
 
-    // Coast foam. Probes are only needed where the water is shallow enough to foam.
+    // Coast foam, only along sea coasts known from the map, so lakes and lone rocks get none
     float foam = 0;
-    [branch] if(vdepth < 2 * breakerDepth && dist < 20000)
-    {
-        float bedDepth = probeDepth(IN.pos.xy, IN.pos.z, vdepth);
-        float3 shore = shoreShape(float3(IN.pos.xy, IN.pos.z), bedDepth);
-        float ragged = tex3Dlod(sampWater3d, float4(IN.pos.xy / 520, 0.04 * time, 0)).a - 0.5;
+    float beach = coast.open * (1 - smoothstep(300, 900, coast.d)) * step(1, place.z);
+    float wash = 1 - smoothstep(2, 14 + 8 * patchy, vdepth);
+    float ragged = noiseAt(float3(IN.pos.xy / 520, 0.04 * time)) - 0.5;
 
-        float wash = 1 - smoothstep(2, 14 + 8 * patchy, vdepth);
+    // Swash: the front runs up into the shallows as a wave arrives, then dissolves
+    float surge = frac((1.5707963 - edgePhase(IN.pos.xy, coast, warp) - 3 * ragged) / 6.2831853);
+    float front = lerp(45, 2, smoothstep(0, 0.35, surge));
+    float sheet = smoothstep(front - 2, front + 1, vdepth) * (1 - smoothstep(front + 4, front + 34, vdepth));
+    float life = smoothstep(0, 0.06, surge) * pow(1 - saturate(surge / 0.75), 1.5);
+    float holes = smoothstep(0.8 * surge, 0.8 * surge + 0.35, lace + 0.15);
+    float swash = swashFoam * sheet * life * holes * (1 - smoothstep(breakerDepth, 1.5 * breakerDepth, vdepth));
 
-        // Swash: the front runs up into the shallows as a swell arrives, then dissolves
-        float surge = frac((1.5707963 - swellPhase(IN.pos.xy, warp) - 3 * ragged) / 6.2831853);
-        float front = lerp(45, 2, smoothstep(0, 0.35, surge));
-        float sheet = smoothstep(front - 2, front + 1, vdepth) * (1 - smoothstep(front + 4, front + 34, vdepth));
-        float life = smoothstep(0, 0.06, surge) * pow(1 - saturate(surge / 0.75), 1.5);
-        float holes = smoothstep(0.8 * surge, 0.8 * surge + 0.35, lace + 0.15);
-        float swash = swashFoam * sheet * life * holes * (0.5 + 0.5 * shore.y);
-
-        foam = (swash + shoreFoam * wash * lace) * shore.x * smoothstep(0, 1.5, vdepth);
-    }
+    foam = (swash + shoreFoam * wash * lace) * beach * smoothstep(0, 1.5, vdepth);
 
     // Relief that still reads under flat light
     result *= 1 + swellContrast * clamp(swellHeight, -1, 1) * fog.a;
@@ -436,9 +495,9 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     // Foam on the ridges of the summed swell. The ridge is found from the height a little
     // before and after this point along the direction of travel.
     float step_ = 150;
-    float hBack = longHeight(IN.pos.xy - step_ * swellDir, warp);
-    float hHere = longHeight(IN.pos.xy, warp);
-    float hFront = longHeight(IN.pos.xy + step_ * swellDir, warp);
+    float hBack = longHeight(IN.pos.xy, coast, warp, -step_);
+    float hHere = longHeight(IN.pos.xy, coast, warp, 0);
+    float hFront = longHeight(IN.pos.xy, coast, warp, step_);
     float rise = (hFront - hBack) / (2 * step_);
     float curve = (hFront - 2 * hHere + hBack) / (step_ * step_);
 
@@ -447,26 +506,28 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float ridge = saturate(-curve / 7e-7) * smoothstep(0.0, 0.4, hHere);
 
     // Long unbroken stretches, chosen mostly along the crest
-    float2 alongCrest = float2(dot(IN.pos.xy, swellDir) / 9000, dot(IN.pos.xy, swellSide) / 2600);
-    float stretches = smoothstep(0.24, 0.5, tex3D(sampWater3d, float3(alongCrest, 0.008 * time)).a);
+    bool shoreward = coast.nearness > 0.5;
+    float2 alongCrest = shoreward ? IN.pos.xy / 4000 : float2(dot(IN.pos.xy, swellDir) / 9000, dot(IN.pos.xy, swellSide) / 2600);
+    float stretches = smoothstep(0.24, 0.5, noiseAt(float3(alongCrest, 0.008 * time)));
 
     // Texture measured from the ridge, so it travels with the wave
-    float2 rideUv = float2(fromRidge / 420, dot(IN.pos.xy, swellSide) / 230);
+    float2 side = shoreward ? float2(0.707, -0.707) : swellSide;
+    float2 rideUv = float2(fromRidge / 420, dot(IN.pos.xy, side) / 230);
     float rideLace = saturate(1.6 * (tex3D(sampWater3d, float3(rideUv, 0.035 * time)).b
                                    + tex3D(sampWater3d, float3(rideUv * 2.3, 0.05 * time)).b));
 
     // Soft falloff on both sides of the ridge, with a short hazy trail behind
     float softness = max(25, 0.006 * dist);
-    float trailWidth = 0.1 * trailLength * swellLength * (1 + 0.5 * patchy) + softness;
+    float trailWidth = 0.1 * trailLength * lerp(swellLength, shoreWaveLength, coast.nearness) * (1 + 0.5 * patchy) + softness;
     float spread = fromRidge / (fromRidge < 0 ? 45 + softness : 90 + softness);
     float lip = exp(-spread * spread);
     float fading = exp(-max(fromRidge, 0) / trailWidth) * smoothstep(-40, 60, fromRidge);
     float haze = smoothstep(0, 0.9, rideLace + 0.15);
 
     float crestAmount = max(lip * (0.75 + 0.25 * rideLace), 0.45 * fading * haze);
-    crestAmount *= swellFoam * ridge * stretches * smoothstep(3, 50, vdepth);
+    crestAmount *= swellFoam * ridge * stretches * coast.open * smoothstep(3, 50, vdepth);
     float crestFace = smoothstep(-260, -90, fromRidge) * (1 - smoothstep(-2 * softness - 20, 0, fromRidge));
-    crestFace *= ridge * stretches * smoothstep(3, 50, vdepth);
+    crestFace *= ridge * stretches * coast.open * smoothstep(3, 50, vdepth);
 #ifdef DYNAMIC_RIPPLES
     crestAmount *= saturate(waveHeight / 8);
     crestFace *= saturate(waveHeight / 8);
@@ -498,7 +559,7 @@ float4 UnderwaterPS(in WaterVertOut IN): COLOR0
     float swellHeight;
     float2 swellSlope, longSlope;
     float warp;
-    getSwell(IN.pos.xy, dist, swellHeight, swellSlope, longSlope, warp);
+    getSwell(IN.pos.xy, dist, readCoast(IN.pos.xy, shorePlace()), swellHeight, swellSlope, longSlope, warp);
     float3 normal = -getFinalWaterNormal(IN.pos.xy, dist, swellSlope, sewer);
 
     // Reflection / refraction pixel distortion factor, wind strength increases distortion

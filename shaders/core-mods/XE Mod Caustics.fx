@@ -11,24 +11,24 @@
 static const float causticsSunlightFactor = 1 - pow(1 - sunVis, 2);
 static const float causticsStrengthScalar = 0.05 * alphaRef * saturate(0.75 * causticsSunlightFactor + 0.35 * length(fogColFar));
 
-// Wet sand. The swell settings must match the ones in XE Mod Water.fx.
-static const float wetHeight = 48;        // how far above the water the ground gets wet, 0 disables
-static const float wetDarkness = 0.2;     // how much wet ground is darkened
-static const float wetGloss = 0.1;       // sky sheen on wet ground at shallow angles
-static const float2 wetSwellDir = float2(0.80, 0.60);
-static const float wetSwellLength = 5200;
-static const float wetSwellSpeed = 0.45;
+// Wet sand. It takes its wave timing and shore map from XE Mod Water.fx.
+static const float wetHeight = 45;        // how far above the water the ground gets wet, 0 disables
+static const float wetDarkness = 0.4;     // how much wet ground is darkened
+static const float wetGloss = 0.15;       // sky sheen on wet ground at shallow angles
 
-// How high the ground is wet: jumps up as a swell arrives, then drains slowly
+// How high the ground is wet: jumps up as a wave arrives, then drains slowly
 float wetReach(float2 xy)
 {
-    float k = 6.2831853 / wetSwellLength;
-    float warp = 9 * tex3Dlod(sampWater3d, float4(xy / 9000, 0.02 * time, 0)).a;
-    float edge = tex3Dlod(sampWater3d, float4(xy / 520, 0.04 * time, 0)).a - 0.5;
-    float phase = dot(wetSwellDir, xy) * k - sqrt(690 * k) * wetSwellSpeed * time + 0.2 * warp;
-    float since = frac((1.5707963 - phase - 3 * edge) / 6.2831853);
+    float reach = 0;
+#ifdef SHORE_WAVES
+    Coast coast = readCoast(xy, shorePlace());
+    float warp = waveWarp(xy);
+    float edge = noiseAt(float3(xy / 520, 0.04 * time)) - 0.5;
+    float since = frac((1.5707963 - edgePhase(xy, coast, warp) - 3 * edge) / 6.2831853);
     float level = lerp(1.0, 0.45, since) * smoothstep(0, 0.08, since) + 0.45 * (1 - smoothstep(0, 0.08, since));
-    return wetHeight * level * (1 + 0.5 * edge);
+    reach = wetHeight * level * (1 + 0.5 * edge) * coast.open;
+#endif
+    return reach;
 }
 
 // Constant for a given compile; kept as in the original shader
