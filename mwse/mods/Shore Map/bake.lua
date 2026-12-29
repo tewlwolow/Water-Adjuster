@@ -6,9 +6,10 @@ local bit = require("bit")
 local bake = {}
 
 local CELL = 8192
-local TILE, COLS, ROWS = 256, 5, 6
-local MAP_W, MAP_H = COLS * (TILE - 2), ROWS * (TILE - 2)
-local SLICES, HEADER = 32, 128
+local SOURCE, SLICES, HEADER = 256, 32, 128
+local TILES = 30
+-- Set for each bake: tile size in texels, tiles across and down, map size in pixels
+local TILE, COLS, ROWS, MAP_W, MAP_H
 local MARGIN = 2 -- cells of open sea added around the land
 
 bake.riverRadius = 1200 -- water narrower than twice this counts as river or inlet
@@ -108,7 +109,7 @@ local function distanceTo(seed, sx, sy)
 end
 
 -- Returns the alpha map and its placement
-function bake.buildMap(files)
+function bake.buildMap(files, tile)
 	local lands = readLand(files)
 	local minX, minY, maxX, maxY
 	for _, l in pairs(lands) do
@@ -127,6 +128,16 @@ function bake.buildMap(files)
 	local originX, originY = minX - MARGIN, minY - MARGIN
 	local cellsX, cellsY = maxX - minX + 1 + 2 * MARGIN, maxY - minY + 1 + 2 * MARGIN
 	assert(originX >= -32768 and originY >= -32768 and cellsX <= 65535 and cellsY <= 65535, "Land area is too large for the map")
+
+	-- Lay the tiles out to suit the shape of the land
+	TILE = tile or SOURCE
+	COLS = 5
+	local function coarsest(cols)
+		return math.max(cellsX / cols, cellsY / (TILES / cols))
+	end
+	if coarsest(6) < coarsest(5) then COLS = 6 end
+	ROWS = TILES / COLS
+	MAP_W, MAP_H = COLS * (TILE - 2), ROWS * (TILE - 2)
 
 	local W, H = MAP_W, MAP_H
 	local sx, sy = cellsX * CELL / W, cellsY * CELL / H
@@ -217,7 +228,10 @@ function bake.buildMap(files)
 		end
 	end
 
-	return map, { originX = originX, originY = originY, cellsX = cellsX, cellsY = cellsY }
+	return map, {
+		originX = originX, originY = originY, cellsX = cellsX, cellsY = cellsY,
+		tile = TILE, cols = COLS, width = W, height = H, unitsX = sx, unitsY = sy,
+	}
 end
 
 local function readFile(path)
@@ -236,49 +250,133 @@ end
 
 local function checkTexture(data)
 	assert(data and data:sub(1, 4) == "DDS ", "water_NRM.dds is missing or not a DDS file")
-	assert(word(data, 13).u == TILE and word(data, 17).u == TILE and word(data, 25).u == SLICES
-		and word(data, 89).u == 32 and #data >= HEADER + TILE * TILE * SLICES * 4,
+	assert(word(data, 13).u == SOURCE and word(data, 17).u == SOURCE and word(data, 25).u == SLICES
+		and word(data, 89).u == 32 and #data >= HEADER + SOURCE * SOURCE * SLICES * 4,
 		"water_NRM.dds is not the standard 256x256x32 uncompressed texture")
 end
 
-function bake.run(files, texturePath, backupPath)
-	local data = readFile(texturePath)
-	checkTexture(data)
-	if not readFile(backupPath) then
-		writeFile(backupPath, data)
+-- The DDS header for a tile x tile x 32 texture. MGE XE builds the mipmaps on load.
+local function makeHeader(data, tile)
+	local head = ffi.new("uint8_t[?]", HEADER)
+	ffi.copy(head, data, HEADER)
+	local function put(at, value)
+		convert.u = value
+		ffi.copy(head + at, convert.b, 4)
 	end
-
-	local map, place = bake.buildMap(files)
-
-	local pixels = ffi.new("uint8_t[?]", #data)
-	ffi.copy(pixels, data, #data)
-	local function setAlpha(x, y, slice, value)
-		pixels[HEADER + ((slice * TILE + y) * TILE + x) * 4 + 3] = value
+	if tile ~= SOURCE then
+		put(12, tile) -- height
+		put(16, tile) -- width
+		put(20, tile * 4) -- pitch
+		put(28, 1) -- mip levels stored in the file
 	end
+	return ffi.string(head, HEADER)
+end
 
-	for slice = 0, COLS * ROWS - 1 do
-		local tx, ty = slice % COLS, math.floor(slice / COLS)
-		for y = 0, TILE - 1 do
-			local j = math.min(math.max(ty * (TILE - 2) + y - 1, 0), MAP_H - 1)
-			for x = 0, TILE - 1 do
-				local i = math.min(math.max(tx * (TILE - 2) + x - 1, 0), MAP_W - 1)
-				setAlpha(x, y, slice, map[j * MAP_W + i])
+-- Copies one slice of the source colours into out, doubling the size if tile is twice the source
+local function fillSlice(out, source, slice, tile)
+	local base = source + HEADER + slice * SOURCE * SOURCE * 4
+	if tile == SOURCE then
+		ffi.copy(out, base, SOURCE * SOURCE * 4)
+		return
+	end
+	for y = 0, tile - 1 do
+		local v = y / 2 - 0.25
+		local y0 = math.floor(v)
+		local fy = v - y0
+		local row0, row1 = (y0 % SOURCE) * SOURCE, ((y0 + 1) % SOURCE) * SOURCE
+		for x = 0, tile - 1 do
+			local u = x / 2 - 0.25
+			local x0 = math.floor(u)
+			local fx = u - x0
+			local a, b = x0 % SOURCE, (x0 + 1) % SOURCE
+			local at = (y * tile + x) * 4
+			for c = 0, 2 do
+				local top = base[(row0 + a) * 4 + c] * (1 - fx) + base[(row0 + b) * 4 + c] * fx
+				local bottom = base[(row1 + a) * 4 + c] * (1 - fx) + base[(row1 + b) * 4 + c] * fx
+				out[at + c] = top * (1 - fy) + bottom * fy + 0.5
 			end
 		end
 	end
+end
+
+function bake.run(files, texturePath, backupPath, highDetail)
+	-- Always build from the untouched texture, so rebaking never compounds
+	local data = readFile(backupPath)
+	if not data then
+		data = readFile(texturePath)
+		checkTexture(data)
+		writeFile(backupPath, data)
+	end
+	checkTexture(data)
+
+	local tile = highDetail and 2 * SOURCE or SOURCE
+	local map, place = bake.buildMap(files, tile)
+
+	local source = ffi.new("uint8_t[?]", #data)
+	ffi.copy(source, data, #data)
 
 	-- Placement, read back by the shaders from the last slice
-	local header = { 173, 83 }
-	for _, value in ipairs({ place.originX + 32768, place.originY + 32768, place.cellsX, place.cellsY }) do
+	local header = { 173, 84 }
+	local function put(value)
 		table.insert(header, value % 256)
 		table.insert(header, math.floor(value / 256))
 	end
-	for x, value in ipairs(header) do
-		setAlpha(x - 1, 0, SLICES - 1, value)
-	end
+	put(place.originX + 32768)
+	put(place.originY + 32768)
+	put(place.cellsX)
+	put(place.cellsY)
+	table.insert(header, COLS)
+	table.insert(header, ROWS)
+	table.insert(header, tile / SOURCE)
 
-	writeFile(texturePath, ffi.string(pixels, #data))
+	-- Written one slice at a time to keep memory use low
+	local f = assert(io.open(texturePath, "wb"))
+	f:write(makeHeader(data, tile))
+	local out = ffi.new("uint8_t[?]", tile * tile * 4)
+	for slice = 0, SLICES - 1 do
+		fillSlice(out, source, slice, tile)
+		if slice < TILES then
+			local tx, ty = slice % COLS, math.floor(slice / COLS)
+			for y = 0, tile - 1 do
+				local j = math.min(math.max(ty * (tile - 2) + y - 1, 0), MAP_H - 1)
+				for x = 0, tile - 1 do
+					local i = math.min(math.max(tx * (tile - 2) + x - 1, 0), MAP_W - 1)
+					out[(y * tile + x) * 4 + 3] = map[j * MAP_W + i]
+				end
+			end
+		elseif slice == SLICES - 1 then
+			-- Each value fills a block, so the shader reads it the same way at either size
+			local block = tile / SOURCE
+			for k, value in ipairs(header) do
+				for y = 0, block - 1 do
+					for x = 0, block - 1 do
+						out[(y * tile + (k - 1) * block + x) * 4 + 3] = value
+					end
+				end
+			end
+		end
+		assert(f:write(ffi.string(out, tile * tile * 4)))
+	end
+	f:close()
 	return place
+end
+
+-- True when the texture already carries a shore map. Reads only a few bytes.
+function bake.isBaked(texturePath)
+	local f = io.open(texturePath, "rb")
+	if not f then return false end
+	local head = f:read(HEADER)
+	local found = false
+	if head and #head == HEADER and head:sub(1, 4) == "DDS " then
+		local tile = word(head, 17).u
+		local block = math.floor(tile / SOURCE)
+		f:seek("set", HEADER + (SLICES - 1) * tile * tile * 4)
+		local first = f:read(2 * block * 4)
+		found = first ~= nil and #first == 2 * block * 4
+			and first:byte(4) == 173 and first:byte(block * 4 + 4) == 84
+	end
+	f:close()
+	return found
 end
 
 function bake.restore(texturePath, backupPath)
