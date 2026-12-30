@@ -210,11 +210,11 @@ Coast readCoast(float2 xy, float4 place)
         c.d = 40 * max(v - 32, 0);
         c.range = 160 * far - 2000;
         float steep = length(rise);
-        if(steep > 0.05) c.dir = -rise / steep;
+        c.dir = -rise / max(steep, 0.7); // shrinks to nothing between coasts instead of flipping
         c.nearness = c.open * (1 - smoothstep(0.35 * shoreRange, shoreRange, c.d));
 
         // Far out, the distance levels off between coasts and past the range of the map
-        c.surf = lerp(1, smoothstep(0.35, 0.75, steep), smoothstep(1500, 4000, c.range));
+        c.surf = lerp(1, smoothstep(0.3, 0.85, steep), smoothstep(300, 1500, c.range));
         c.surf *= 1 - smoothstep(28000, 36000, c.range);
     }
 
@@ -516,13 +516,16 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float farAway = smoothstep(2500, 16000, dist);
     float3 through = 0.85 * exp(-(depth / viewCos) / clarity) * (1 - 0.8 * farAway);
     float deepness = saturate(depth / 900);
-    float3 deepColor = depthColor * lerp(1, float3(0.72, 0.88, 1.05), depthGrade);
-    float3 bedColor = tex2Dproj(sampRefract, newscrpos).rgb * lerp(1, float3(0.9, 1.12, 1.08), depthGrade * (1 - deepness));
+    // A broad stretch of sea seen from a distance looks deeper and darker than water up close.
+    // Darkening and tint apply to the water itself, before fog, so it still fades into the horizon.
+    float dim = 1 - distanceDarkening * farAway;
+    float3 deepColor = fogApply(depthBaseColor * lerp(1, float3(0.72, 0.88, 1.05), depthGrade) * dim, fog);
+    float3 bedColor = tex2Dproj(sampRefract, newscrpos).rgb * lerp(1, float3(0.9, 1.12, 1.08), depthGrade * (1 - deepness) * fog.a);
     float3 refracted = lerp(deepColor, bedColor, through);
 
     // Reflection
     float3 reflected = getProjectedReflection(IN.screenposclamp - float4(2.1 * reffactor.x, -abs(reffactor.y), 0, 0));
-    reflected = lerp(fog.rgb, reflected, fog.a);
+    reflected = lerp(fog.rgb, reflected * dim, fog.a);
 
     // Smooth out high frequencies at a distance
     float3 adjustnormal = lerp(float3(0, 0, 0.1), normal, pow(saturate(1.05 * fog.a), 2));
@@ -547,9 +550,6 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float sparkle = pow(vdotr, lerp(500, 90, roughness)) * lerp(2.2, 0.9, roughness);
     float3 spec = sunColAdjusted * (glitter * sparkle + 0.07 * pow(vdotr, 4));
     result += spec * fog.a;
-
-    // A broad stretch of sea seen from a distance looks deeper and darker than water up close
-    result *= 1 - distanceDarkening * farAway * sqrt(fog.a);
 
     // Soft water edge
     float3 behind = tex2Dproj(sampRefract, IN.screenpos).rgb;
@@ -591,7 +591,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float foam = max(swash, shoreFoam * (1 - smoothstep(2, 14, vdepth))) * beach * coast.surf * smoothstep(0, 1.5, vdepth);
 
     // Relief that still reads under flat light
-    result *= 1 + swellContrast * clamp(swellHeight, -1, 1) * fog.a;
+    result *= 1 + swellContrast * clamp(swellHeight, -1, 1) * fog.a * fog.a;
 
     // Breaking crests. Distance behind the crest is in world units, negative in front.
     float waveLength = swellLength * waveSlowing(coast);
@@ -633,7 +633,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
 
     // Shade the face in front of the lip to show the wave's shape
     float crestFace = smoothstep(-260, -90, edge) * (1 - smoothstep(-2 * crestEdge - 20, 0, edge));
-    result *= 1 - 0.3 * faceShadow * crestFace * breaking * fog.a;
+    result *= 1 - 0.3 * faceShadow * crestFace * breaking * fog.a * fog.a;
 
     // Takes on the colour of the light, brightest along the lip
     float3 lit = saturate(0.8 * sunAmb + 0.55 * sunColAdjusted + 0.15 * skyCol);
