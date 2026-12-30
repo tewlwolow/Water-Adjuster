@@ -21,12 +21,17 @@ local function pluginFiles()
 	return files, table.concat(names, "|")
 end
 
+-- Everything that makes a baked map out of date when it changes
+local function stamp(loadOrder)
+	return string.format("%s|v3|%s", loadOrder, tostring(config.highDetail))
+end
+
 local function bakeNow()
 	local files, loadOrder = pluginFiles()
 	local started = os.clock()
 	local ok, result = pcall(bake.run, files, texturePath, backupPath, config.highDetail)
 	if ok then
-		config.loadOrder = loadOrder
+		config.loadOrder = stamp(loadOrder)
 		mwse.saveConfig("Shore Map", config)
 		mwse.log("[Shore Map] baked %dx%d cells from (%d, %d) in %.1f s",
 			result.cellsX, result.cellsY, result.originX, result.originY, os.clock() - started)
@@ -57,7 +62,7 @@ end
 event.register(tes3.event.initialized, function()
 	local _, loadOrder = pluginFiles()
 	local baked = bake.isBaked(texturePath)
-	local current = baked and config.loadOrder == loadOrder
+	local current = baked and config.loadOrder == stamp(loadOrder)
 	mwse.log("[Shore Map] map at launch: %s", current and "present" or baked and "out of date" or "missing")
 	if config.autoBake and not current then
 		bakeNow()

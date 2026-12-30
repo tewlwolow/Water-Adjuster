@@ -7,12 +7,14 @@ local bake = {}
 
 local CELL = 8192
 local SOURCE, SLICES, HEADER = 256, 32, 128
-local TILES = 30
+local TILES = 15 -- per map: slices 0-14 hold the shore distance, 15-29 the wave distance
 -- Set for each bake: tile size in texels, tiles across and down, map size in pixels
 local TILE, COLS, ROWS, MAP_W, MAP_H
 local MARGIN = 2 -- cells of open sea added around the land
 
 bake.riverRadius = 1200 -- water narrower than twice this counts as river or inlet
+bake.isletArea = 4e7    -- land smaller than this (about 6300 x 6300 units) draws no waves
+bake.swellAngle = 37    -- drift direction of noise and streaks, degrees from east toward north
 
 local convert = ffi.new("union { uint8_t b[4]; uint32_t u; int32_t i; float f; }")
 local function word(s, at)
@@ -108,7 +110,75 @@ local function distanceTo(seed, sx, sy)
 	return d
 end
 
--- Returns the alpha map and its placement
+-- Clears patches of land too small to matter to a long swell
+local function removeIslets(land, sx, sy)
+	local W, H = MAP_W, MAP_H
+	local seen = ffi.new("uint8_t[?]", W * H)
+	local list = ffi.new("int32_t[?]", W * H)
+	local limit = bake.isletArea / (sx * sy)
+	for start = 0, W * H - 1 do
+		if land[start] == 1 and seen[start] == 0 then
+			seen[start] = 1
+			list[0] = start
+			local count, at = 1, 0
+			while at < count do
+				local k = list[at]
+				at = at + 1
+				local i, j = k % W, math.floor(k / W)
+				for dj = -1, 1 do
+					for di = -1, 1 do
+						local x, y = i + di, j + dj
+						if x >= 0 and y >= 0 and x < W and y < H then
+							local n = y * W + x
+							if land[n] == 1 and seen[n] == 0 then
+								seen[n] = 1
+								list[count] = n
+								count = count + 1
+							end
+						end
+					end
+				end
+			end
+			if count < limit then
+				for n = 0, count - 1 do land[list[n]] = 0 end
+			end
+		end
+	end
+end
+
+-- Signed distance to the coast (negative on land), smoothed more the further out it is so that
+-- distant wave fronts are long sweeping curves instead of tracing every inlet
+local function waveDistance(land, toLand, sx, sy)
+	local W, H = MAP_W, MAP_H
+	local sea = ffi.new("uint8_t[?]", W * H)
+	for k = 0, W * H - 1 do sea[k] = 1 - land[k] end
+	local toSea = distanceTo(sea, sx, sy)
+
+	local D = ffi.new("float[?]", W * H)
+	for k = 0, W * H - 1 do D[k] = toLand[k] - toSea[k] end
+
+	local copy = ffi.new("float[?]", W * H)
+	for pass = 1, 16 do
+		local step = pass <= 8 and 3 or 1
+		ffi.copy(copy, D, 4 * W * H)
+		for j = step, H - 1 - step do
+			for i = step, W - 1 - step do
+				local k = j * W + i
+				if copy[k] > (pass <= 8 and 5000 or 2000) then
+					D[k] = (copy[k] + copy[k - step] + copy[k + step] + copy[k - step * W] + copy[k + step * W]) / 5
+				end
+			end
+		end
+	end
+
+	local out = ffi.new("uint8_t[?]", W * H)
+	for k = 0, W * H - 1 do
+		out[k] = math.floor(math.min(math.max((D[k] + 2000) / 160, 0), 255) + 0.5)
+	end
+	return out
+end
+
+-- Returns the shore distance map, its placement and the wave distance map
 function bake.buildMap(files, tile)
 	local lands = readLand(files)
 	local minX, minY, maxX, maxY
@@ -131,11 +201,11 @@ function bake.buildMap(files, tile)
 
 	-- Lay the tiles out to suit the shape of the land
 	TILE = tile or SOURCE
-	COLS = 5
+	COLS = 3
 	local function coarsest(cols)
 		return math.max(cellsX / cols, cellsY / (TILES / cols))
 	end
-	if coarsest(6) < coarsest(5) then COLS = 6 end
+	if coarsest(5) < coarsest(3) then COLS = 5 end
 	ROWS = TILES / COLS
 	MAP_W, MAP_H = COLS * (TILE - 2), ROWS * (TILE - 2)
 
@@ -157,6 +227,8 @@ function bake.buildMap(files, tile)
 			end
 		end
 	end
+
+	removeIslets(land, sx, sy)
 
 	-- Open sea: water wider than a river that connects to the edge of the map
 	local toLand = distanceTo(land, sx, sy)
@@ -229,9 +301,10 @@ function bake.buildMap(files, tile)
 	end
 
 	return map, {
+		swellAngle = bake.swellAngle,
 		originX = originX, originY = originY, cellsX = cellsX, cellsY = cellsY,
 		tile = TILE, cols = COLS, width = W, height = H, unitsX = sx, unitsY = sy,
-	}
+	}, waveDistance(land, toLand, sx, sy)
 end
 
 local function readFile(path)
@@ -310,13 +383,13 @@ function bake.run(files, texturePath, backupPath, highDetail)
 	checkTexture(data)
 
 	local tile = highDetail and 2 * SOURCE or SOURCE
-	local map, place = bake.buildMap(files, tile)
+	local map, place, delay = bake.buildMap(files, tile)
 
 	local source = ffi.new("uint8_t[?]", #data)
 	ffi.copy(source, data, #data)
 
 	-- Placement, read back by the shaders from the last slice
-	local header = { 173, 84 }
+	local header = { 173, 86 }
 	local function put(value)
 		table.insert(header, value % 256)
 		table.insert(header, math.floor(value / 256))
@@ -328,6 +401,7 @@ function bake.run(files, texturePath, backupPath, highDetail)
 	table.insert(header, COLS)
 	table.insert(header, ROWS)
 	table.insert(header, tile / SOURCE)
+	put(math.floor((bake.swellAngle % 360) / 360 * 65536 + 0.5) % 65536)
 
 	-- Written one slice at a time to keep memory use low
 	local f = assert(io.open(texturePath, "wb"))
@@ -335,13 +409,15 @@ function bake.run(files, texturePath, backupPath, highDetail)
 	local out = ffi.new("uint8_t[?]", tile * tile * 4)
 	for slice = 0, SLICES - 1 do
 		fillSlice(out, source, slice, tile)
-		if slice < TILES then
-			local tx, ty = slice % COLS, math.floor(slice / COLS)
+		if slice < 2 * TILES then
+			local field, index = map, slice
+			if slice >= TILES then field, index = delay, slice - TILES end
+			local tx, ty = index % COLS, math.floor(index / COLS)
 			for y = 0, tile - 1 do
 				local j = math.min(math.max(ty * (tile - 2) + y - 1, 0), MAP_H - 1)
 				for x = 0, tile - 1 do
 					local i = math.min(math.max(tx * (tile - 2) + x - 1, 0), MAP_W - 1)
-					out[(y * tile + x) * 4 + 3] = map[j * MAP_W + i]
+					out[(y * tile + x) * 4 + 3] = field[j * MAP_W + i]
 				end
 			end
 		elseif slice == SLICES - 1 then
@@ -373,7 +449,7 @@ function bake.isBaked(texturePath)
 		f:seek("set", HEADER + (SLICES - 1) * tile * tile * 4)
 		local first = f:read(2 * block * 4)
 		found = first ~= nil and #first == 2 * block * 4
-			and first:byte(4) == 173 and first:byte(block * 4 + 4) == 84
+			and first:byte(4) == 173 and first:byte(block * 4 + 4) == 86
 	end
 	f:close()
 	return found
