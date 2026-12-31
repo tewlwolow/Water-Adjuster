@@ -38,8 +38,8 @@ static const float crestGlow = 1.0;       // light through wave crests, 0 disabl
 static const float glitter = 1.0;         // sun sparkle strength
 static const float distanceDarkening = 0.45; // how much darker the sea looks from far off, 0 disables
 static const float depthGrade = 0.5;      // clearer shallows and deeper blue water, 0 is stock colour
-static const float shoreRange = 5000;     // distance from the coast where waves slow and crowd together
-static const float slowSpeed = 0.35;      // wave speed and spacing at the coast
+static const float shoreRange = 3500;     // distance from the coast where waves change speed
+static const float slowSpeed = 2.0;       // wave speed at the coast, above 1 they speed up as they come in
 static const float aeration = 0.2;       // milky green water under broken waves, 0 disables
 static const float windSlicks = 0.6;      // long glassy patches on open water, 0 disables
 static const float inlandWaves = 0.08;    // wave size left on lakes and rivers
@@ -240,6 +240,7 @@ Coast readCoast(float2 xy, float4 place)
         // Far out, the distance levels off between coasts and past the range of the map
         c.surf = lerp(1, smoothstep(0.3, 0.85, steep), smoothstep(300, 1500, c.range));
         c.surf *= 1 - smoothstep(28000, 36000, c.range);
+        c.surf *= lerp(1, saturate((c.d - 350) / 1450), c.open); // sea waves die away before the beach
     }
 
     return c;
@@ -286,7 +287,7 @@ void addSeaWaves(float2 xy, Coast c, float warp, inout float h, inout float2 slo
     float s, co;
     sincos(edgePhase(xy, c, warp), s, co);
     float b = saturate(0.5 + 0.5 * s);
-    float sharp = crestSharpness + 1.3 * c.nearness;
+    float sharp = crestSharpness + 0.5 * c.nearness;
     float size = lerp(0.7, 1.3, waveSet(xy, c)) * c.surf;
     mainH += 0.68 * size * (2 * pow(b, sharp) - 0.65);
     mainSlope += c.dir * (0.68 * size * 0.08 * pow(b, 0.6) * co / sqrt(waveSlowing(c)));
@@ -576,6 +577,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
 
     // Schlick fresnel
     float fresnel = 0.02 + 0.98 * pow(1 - saturate(dot(-EyeVec, normalize(adjustnormal))), 5);
+    fresnel *= 1 - 0.75 * saturate(dist / 8000); // distant water keeps its own colour
     float3 result = lerp(refracted, reflected, fresnel);
 
     // Light scattering through wave crests
@@ -613,7 +615,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     // Swash: a front runs up the shallows, then drains back leaving a long trail of lace
     float surge = frac((swashRate * (1.5707963 - phase) - 3 * ragged) / 6.2831853);
     float drained = saturate((surge - 0.3) / 0.7);
-    float reach = (surge < 0.3 ? lerp(60, 2, smoothstep(0, 0.3, surge)) : lerp(2, 85, drained)) * (1 + ragged);
+    float reach = (surge < 0.3 ? lerp(60, 2, surge * surge / 0.09) : lerp(2, 85, drained)) * (1 + ragged);
     float softEdge = 1 + 0.004 * dist;
     float behindFront = vdepth - reach + 9 * lobes + 6 * tips; // positive on the deeper side
 
@@ -628,7 +630,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float swash = max(max(shoreLip, 0.62 * sheet * (1 - 0.55 * drained)), 0.62 * left * (1 - drained)) * alive;
     // Bubbles burst as the water draws back, so it thins into open lace
     swash *= swashFoam / 0.65 * (1 - 0.45 * drained) * (1 - smoothstep(0.5 * breakerDepth, breakerDepth, vdepth));
-    float foam = max(swash, shoreFoam * (1 - smoothstep(2, 14, vdepth))) * beach * coast.surf * smoothstep(0, 1.5, vdepth);
+    float foam = max(swash, shoreFoam * (1 - smoothstep(2, 14, vdepth))) * beach * smoothstep(0, 1.5, vdepth);
 
     // Relief that still reads under flat light
     result *= 1 + swellContrast * clamp(swellHeight, -1, 1) * fog.a * fog.a;
@@ -640,7 +642,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     // Crests break in short separate stretches that taper away at both ends
     float stretch = smoothstep(0.41, 0.52, noiseAt(float3(IN.pos.xy / 4200, 0.012 * time)));
     float breaking = saturate(stretch + 0.2 * coast.nearness * stretch) * coast.surf * coast.open;
-    breaking *= saturate(swellFoam / 0.6) * smoothstep(3, 50, vdepth);
+    breaking *= saturate(swellFoam / 0.6) * smoothstep(40, 220, vdepth);
 #ifdef DYNAMIC_RIPPLES
     breaking *= saturate(waveHeight / 8);
 #endif
@@ -651,7 +653,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float crestLead = smoothstep(-crestEdge, crestEdge, edge);
 
     // A bright lip, then a thin veil that is gone within a short way behind it
-    float reachBack = foamFade * (0.25 + 0.75 * breaking) * (0.7 + 0.6 * patchy);
+    float reachBack = foamFade * (0.25 + 0.75 * breaking) * (0.7 + 0.6 * patchy) * (1 - 0.65 * coast.nearness); // short trail near the coast
     float wakeAge = saturate(edge / max(reachBack, 1));
     float wake = crestLead * (1 - wakeAge) * (1 - wakeAge);
     float lip = crestLead * exp(-max(edge, 0) / (14 + 60 * breaking));
@@ -668,7 +670,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     // Air stirred into the water under a broken wave shows as milky green
     float3 lightOnWater = saturate(0.8 * sunAmb + 0.5 * sunColAdjusted + 0.15 * skyCol);
     float milk = 0.6 * aeration * breaking * wake * (0.2 + 1.3 * patchy) * saturate(1 - dist / 20000);
-    milk = saturate(milk + aeration * swash * beach * coast.surf);
+    milk = saturate(milk + aeration * swash * beach);
     result = lerp(result, fogApply(lightOnWater * float3(0.16, 0.38, 0.36), fog), milk * fog.a);
 
     // Shade the face in front of the lip to show the wave's shape
