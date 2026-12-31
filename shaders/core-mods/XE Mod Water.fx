@@ -11,6 +11,11 @@ sampler sampReflect = sampler_state { texture = <tex0>; minfilter = linear; magf
 sampler sampRefract = sampler_state { texture = <tex2>; minfilter = linear; magfilter = linear; mipfilter = none; addressu = clamp; addressv = clamp; };
 
 //------------------------------------------------------------
+// Water colour and clarity, set in game by the Water Adjuster mod
+
+#include "XE Mod Water Settings.fx"
+
+//------------------------------------------------------------
 // Tweakables
 
 static const float3 waterTint = float3(1, 1, 1);  // multiplies the stock water colour
@@ -27,7 +32,8 @@ static const float breakerDepth = 260;    // water depth (units) that counts as 
 static const float crestSharpness = 2.7;  // 1.6 is rounded, higher gives pointed crests and wide troughs
 static const float swellFoam = 0.6;       // foam on open-water swell crests, 0 disables
 static const float foamFade = 250;        // how far behind a crest its foam reaches (units) before fading out
-static const float swashFoam = 0.8;       // pulsing foam that rushes up the shore, 0 disables
+static const float swashFoam = 0.7;       // pulsing foam that rushes up the shore, 0 disables
+static const float swashRate = 2;         // surges up the shore per swell crest, whole numbers only
 static const float crestGlow = 1.0;       // light through wave crests, 0 disables
 static const float glitter = 1.0;         // sun sparkle strength
 static const float distanceDarkening = 0.45; // how much darker the sea looks from far off, 0 disables
@@ -37,6 +43,8 @@ static const float slowSpeed = 0.35;      // wave speed and spacing at the coast
 static const float aeration = 0.2;       // milky green water under broken waves, 0 disables
 static const float windSlicks = 0.6;      // long glassy patches on open water, 0 disables
 static const float inlandWaves = 0.08;    // wave size left on lakes and rivers
+static const float inlandRipple = 0.45;   // small ripple strength there, 1 matches the sea
+static const float inlandVisibility = 500; // how far you see into it (units), smaller is murkier
 static const float foamOpacity = 0.85;    // how much the foam hides the water at its thickest
 static const float shoreFoam = 0.0;       // constant waterline foam, also rings rocks and roots in shallows
 static const float3 clarity = float3(650, 900, 850); // how far red, green, blue light travels
@@ -188,6 +196,22 @@ struct Coast
     float nearness; // 1 in the slow water by the coast
 };
 
+// How much a spot belongs to the sea, 1 at sea to 0 well away from it. It looks at how much sea
+// there is around the spot, so that sea and inland water turn into each other gradually.
+float seaAround(float2 xy, float4 place)
+{
+    static const float2 around[9] = {
+        float2(0, 0),
+        float2(600, 0), float2(-600, 0), float2(0, 600), float2(0, -600),
+        float2(1000, 1000), float2(-1000, 1000), float2(1000, -1000), float2(-1000, -1000)
+    };
+    float sea = 0;
+    [unroll] for(int i = 0; i < 9; i++)
+        sea += saturate(shoreValue(xy + around[i], place, 0) / 32);
+
+    return smoothstep(0.03, 0.55, sea / 9);
+}
+
 Coast readCoast(float2 xy, float4 place)
 {
     Coast c;
@@ -206,7 +230,7 @@ Coast readCoast(float2 xy, float4 place)
         float far = shoreValueSmooth(xy, place, 15);
         float2 rise = (float2(shoreValueSmooth(dx, place, 15), shoreValueSmooth(dy, place, 15)) - far) * (160.0 / 600);
 
-        c.open = smoothstep(6, 30, v);
+        c.open = seaAround(xy, place);
         c.d = 40 * max(v - 32, 0);
         c.range = 160 * far - 2000;
         float steep = length(rise);
@@ -493,6 +517,10 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     getSwell(IN.pos.xy, dist, coast, swellHeight, swellSlope, longSlope, warp);
     float3 normal = getFinalWaterNormal(IN.pos.xy, dist, swellSlope, sewer);
 
+    // Lakes, rivers and swamps: calmer, browner and murkier than the sea
+    float inland = 1 - coast.open;
+    normal = normalize(float3(normal.xy * lerp(1, inlandRipple, inland), normal.z));
+
     float2 reffactor = (windFactor * dist + 0.1) * normal.xy;
 
     // Water thickness along the view ray, and straight down
@@ -514,13 +542,24 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
 
     // Absorption per colour channel
     float farAway = smoothstep(2500, 16000, dist);
-    float3 through = 0.85 * exp(-(depth / viewCos) / clarity) * (1 - 0.8 * farAway);
+    float waterClarity = lerp(seaClarity, otherClarity, inland);
+    float3 through = 0.85 * exp(-(depth / viewCos) / (clarity * waterClarity)) * (1 - 0.8 * farAway);
+    through *= lerp(1, exp(-(depth / viewCos) / (inlandVisibility * otherClarity)), inland);
     float deepness = saturate(depth / 900);
     // A broad stretch of sea seen from a distance looks deeper and darker than water up close.
     // Darkening and tint apply to the water itself, before fog, so it still fades into the horizon.
-    float dim = 1 - distanceDarkening * farAway;
-    float3 deepColor = fogApply(depthBaseColor * lerp(1, float3(0.72, 0.88, 1.05), depthGrade) * dim, fog);
-    float3 bedColor = tex2Dproj(sampRefract, newscrpos).rgb * lerp(1, float3(0.9, 1.12, 1.08), depthGrade * (1 - deepness) * fog.a);
+    float dim = 1 - distanceDarkening * farAway * (1 - inland);
+    // The colour picked in Water Adjuster is how deep water looks at midday. The light of the
+    // scene darkens and lightly tints it from there.
+    float3 sceneLight = 0.3 * sunColAdjusted + 0.35 * (2 * skyCol + fogColFar);
+    float brightness = dot(sceneLight, float3(0.3, 0.55, 0.15));
+    float3 waterColour = lerp(seaColour, otherColour, inland);
+    float3 litColour = waterColour * lerp(float3(brightness, brightness, brightness), sceneLight, 0.3);
+    float3 deepColor = fogApply(litColour * dim, fog);
+    float3 bedColor = tex2Dproj(sampRefract, newscrpos).rgb * lerp(1, lerp(float3(0.9, 1.12, 1.08), float3(0.98, 1.04, 0.95), inland), depthGrade * (1 - deepness) * fog.a);
+    // and its hue carries into the shallows
+    float3 hue = min(waterColour / max(dot(waterColour, float3(0.3, 0.55, 0.15)), 0.04), 2);
+    bedColor *= lerp(1, hue, 0.25 * saturate(depth / 300) * fog.a);
     float3 refracted = lerp(deepColor, bedColor, through);
 
     // Reflection
@@ -572,7 +611,7 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
     float phase = edgePhase(IN.pos.xy, coast, warp);
 
     // Swash: a front runs up the shallows, then drains back leaving a long trail of lace
-    float surge = frac((1.5707963 - phase - 3 * ragged) / 6.2831853);
+    float surge = frac((swashRate * (1.5707963 - phase) - 3 * ragged) / 6.2831853);
     float drained = saturate((surge - 0.3) / 0.7);
     float reach = (surge < 0.3 ? lerp(60, 2, smoothstep(0, 0.3, surge)) : lerp(2, 85, drained)) * (1 + ragged);
     float softEdge = 1 + 0.004 * dist;
@@ -580,14 +619,15 @@ float4 WaterPS(in WaterVertOut IN): COLOR0
 
     // A thick scalloped front, with the sheet behind it opening into holes further back
     float lead = smoothstep(-2 * softEdge - 2, 2 * softEdge + 2, behindFront);
-    float sheet = lead * exp(-max(behindFront - 6, 0) / 40);
+    float sheet = lead * exp(-max(behindFront - 4, 0) / 20);
     // Draining water leaves a thinner film up the beach behind it
-    float left = (1 - lead) * exp(min(behindFront, 0) / 28) * drained * 1.2;
+    float left = (1 - lead) * exp(min(behindFront, 0) / 18) * drained * 1.2;
 
-    float alive = smoothstep(0, 0.07, surge) * (1 - smoothstep(0.82, 1, surge));
-    float shoreLip = lead * exp(-max(behindFront, 0) / 9) * (1 - 0.8 * drained);
+    float alive = smoothstep(0, 0.07, surge) * (1 - smoothstep(0.6, 1, surge));
+    float shoreLip = lead * exp(-max(behindFront, 0) / 6) * (1 - 0.8 * drained);
     float swash = max(max(shoreLip, 0.62 * sheet * (1 - 0.55 * drained)), 0.62 * left * (1 - drained)) * alive;
-    swash *= swashFoam / 0.65 * (1 - smoothstep(breakerDepth, 1.5 * breakerDepth, vdepth));
+    // Bubbles burst as the water draws back, so it thins into open lace
+    swash *= swashFoam / 0.65 * (1 - 0.45 * drained) * (1 - smoothstep(0.5 * breakerDepth, breakerDepth, vdepth));
     float foam = max(swash, shoreFoam * (1 - smoothstep(2, 14, vdepth))) * beach * coast.surf * smoothstep(0, 1.5, vdepth);
 
     // Relief that still reads under flat light

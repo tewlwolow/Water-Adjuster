@@ -16,17 +16,19 @@ static const float wetHeight = 45;        // how far above the water the ground 
 static const float wetDarkness = 0.4;     // how much wet ground is darkened
 static const float wetGloss = 0.15;       // sky sheen on wet ground at shallow angles
 
+// Lakes, rivers and swamps have finer, slower, weaker caustics that die out sooner
+static const float inlandCaustics = 0.5;  // strength compared with the sea
+
 // How high the ground is wet: jumps up as a wave arrives, then drains slowly
-float wetReach(float2 xy)
+float wetReach(float2 xy, Coast coast)
 {
     float reach = 0;
 #ifdef SHORE_WAVES
-    Coast coast = readCoast(xy, shorePlace());
     float warp = waveWarp(xy);
     float edge = noiseAt(float3(xy / 520, 0.04 * time)) - 0.5;
-    float since = frac((1.5707963 - edgePhase(xy, coast, warp) - 3 * edge) / 6.2831853);
+    float since = frac((swashRate * (1.5707963 - edgePhase(xy, coast, warp)) - 3 * edge) / 6.2831853);
     float level = lerp(1.0, 0.45, since) * smoothstep(0, 0.08, since) + 0.45 * (1 - smoothstep(0, 0.08, since));
-    reach = wetHeight * level * (1 + 0.5 * edge) * coast.open;
+    reach = wetHeight * level * (1 + 0.5 * edge) * smoothstep(0.02, 0.3, coast.open); // sea shores only
 #endif
     return reach;
 }
@@ -79,15 +81,26 @@ float4 CausticsPS(DeferredOut IN) : COLOR0
     clip(max(wetHeight * 1.5 - height, -uwpos.z));
 
     float3 sunray = uwpos - sunVec * (uwpos.z / sunVec.z);
-    float caust = causticsStrengthScalar * 5 * tex3D(sampWater3d, float3(sunray.xy / 1104, rand * time)).b;
+    Coast coast = readCoast(uwpos.xy, shorePlace());
+    float inland = 1 - coast.open;
+    float seaPattern = tex3D(sampWater3d, float3(sunray.xy / 1104, rand * time)).b;
+    float inlandPattern = tex3D(sampWater3d, float3(sunray.xy / 640, 0.6 * rand * time)).b;
+    float caust = causticsStrengthScalar * 5 * lerp(seaPattern, inlandPattern, inland);
     caust *= saturate(125 / depth * min(fwidth(sunray.x), fwidth(sunray.y)));
-    c *= 1 + (caust - rand) * saturate(exp(uwpos.z / 400)) * saturate(uwpos.z / -30) * fog;
+
+    // The scene is already fogged, so only brighten or darken what shows through the fog
+    float3 surface = max(c - (1 - fog) * fogColNear, 0);
+    c += surface * (caust - rand) * saturate(exp(uwpos.z / lerp(400, 170, inland))) * saturate(uwpos.z / -30)
+        * lerp(1, inlandCaustics, inland) * fog;
 
     // Darken the ground just above the water, with a faint sheen
-    float reach = wetReach(uwpos.xy);
-    float wet = (1 - smoothstep(0.6 * reach, reach + 0.01, height)) * smoothstep(-4, 0, height) * fog;
+    float reach = wetReach(uwpos.xy, coast);
+    float wet = (1 - smoothstep(0.6 * reach, reach + 0.01, height)) * smoothstep(-4, 0, height);
+    wet *= saturate(reach / 10); // no wet line at all where no waves wash up
+    // Fades out quickly with distance and in thick fog, where it would read as a black outline
+    wet *= fog * fog * fog * fog * (1 - smoothstep(2000, 5000, depth * distanceScale));
     float grazing = 1 - saturate(dot(normalize(IN.eye), normal));
-    c *= 1 - wetDarkness * wet;
+    c -= surface * wetDarkness * wet;
     c += skyCol * wetGloss * pow(grazing, 4) * wet;
 
     if(fresnel > 0.9)
