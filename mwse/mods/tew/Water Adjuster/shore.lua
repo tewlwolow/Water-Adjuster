@@ -30,7 +30,7 @@ end
 
 -- Everything that makes a baked map out of date when it changes
 local function stamp(loadOrder)
-	return string.format("%s|v3|%s", loadOrder, tostring(settings.highDetail))
+	return string.format("%s|v4|%s", loadOrder, tostring(settings.highDetail))
 end
 
 -- Hash of a whole file, or nil if it can't be read

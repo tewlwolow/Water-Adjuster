@@ -14,6 +14,7 @@ local MARGIN = 2 -- cells of open sea added around the land
 
 bake.riverRadius = 1200 -- water narrower than twice this counts as river or inlet
 bake.isletArea = 4e7    -- land smaller than this (about 6300 x 6300 units) draws no waves
+bake.seaBlend = 3000    -- how far sea and inland water fade into each other
 bake.swellAngle = 37    -- drift direction of noise and streaks, degrees from east toward north
 
 local convert = ffi.new("union { uint8_t b[4]; uint32_t u; int32_t i; float f; }")
@@ -178,6 +179,44 @@ local function waveDistance(land, toLand, sx, sy)
 	return out
 end
 
+-- Sum of the values within r pixels, along rows then columns
+local function boxBlur(v, rx, ry)
+	local W, H = MAP_W, MAP_H
+	local line = ffi.new("float[?]", math.max(W, H))
+	local function pass(first, step, count, r)
+		for i = 0, count - 1 do line[i] = v[first + i * step] end
+		local sum = 0
+		for i = -r, r do sum = sum + line[math.min(math.max(i, 0), count - 1)] end
+		for i = 0, count - 1 do
+			v[first + i * step] = sum / (2 * r + 1)
+			sum = sum + line[math.min(i + r + 1, count - 1)] - line[math.max(i - r, 0)]
+		end
+	end
+	for j = 0, H - 1 do pass(j * W, 1, W, rx) end
+	for i = 0, W - 1 do pass(i, W, H, ry) end
+end
+
+-- How much of the water around each pixel is open sea, 0 to 1. Land doesn't count either way.
+local function seaShare(map, land, sx, sy)
+	local W, H = MAP_W, MAP_H
+	local sea, water = ffi.new("float[?]", W * H), ffi.new("float[?]", W * H)
+	for k = 0, W * H - 1 do
+		sea[k] = map[k] >= 32 and land[k] == 0 and 1 or 0
+		water[k] = land[k] == 0 and 1 or 0
+	end
+	-- Three box blurs make a smooth, bell shaped one
+	local rx = math.max(1, math.floor(bake.seaBlend / sx / 1.5 + 0.5))
+	local ry = math.max(1, math.floor(bake.seaBlend / sy / 1.5 + 0.5))
+	for _ = 1, 3 do
+		boxBlur(sea, rx, ry)
+		boxBlur(water, rx, ry)
+	end
+	for k = 0, W * H - 1 do
+		sea[k] = water[k] > 0.001 and math.min(sea[k] / water[k], 1) or 0
+	end
+	return sea
+end
+
 -- Returns the shore distance map, its placement and the wave distance map
 function bake.buildMap(files, tile)
 	local lands = readLand(files)
@@ -304,7 +343,7 @@ function bake.buildMap(files, tile)
 		swellAngle = bake.swellAngle,
 		originX = originX, originY = originY, cellsX = cellsX, cellsY = cellsY,
 		tile = TILE, cols = COLS, width = W, height = H, unitsX = sx, unitsY = sy,
-	}, waveDistance(land, toLand, sx, sy)
+	}, waveDistance(land, toLand, sx, sy), seaShare(map, land, sx, sy)
 end
 
 local function readFile(path)
@@ -383,7 +422,7 @@ function bake.run(files, texturePath, backupPath, highDetail)
 	checkTexture(data)
 
 	local tile = highDetail and 2 * SOURCE or SOURCE
-	local map, place, delay = bake.buildMap(files, tile)
+	local map, place, delay, share = bake.buildMap(files, tile)
 
 	local source = ffi.new("uint8_t[?]", #data)
 	ffi.copy(source, data, #data)
@@ -402,6 +441,7 @@ function bake.run(files, texturePath, backupPath, highDetail)
 	table.insert(header, ROWS)
 	table.insert(header, tile / SOURCE)
 	put(math.floor((bake.swellAngle % 360) / 360 * 65536 + 0.5) % 65536)
+	table.insert(header, 1) -- the sea blend is in slice 30
 
 	-- Written one slice at a time to keep memory use low
 	local f = assert(io.open(texturePath, "wb"))
@@ -418,6 +458,22 @@ function bake.run(files, texturePath, backupPath, highDetail)
 				for x = 0, tile - 1 do
 					local i = math.min(math.max(tx * (tile - 2) + x - 1, 0), MAP_W - 1)
 					out[(y * tile + x) * 4 + 3] = field[j * MAP_W + i]
+				end
+			end
+		elseif slice == 2 * TILES then
+			-- The sea blend is so smooth that one slice holds the whole map
+			local inner = tile - 2
+			for y = 0, tile - 1 do
+				local v = math.min(math.max(y - 1, 0), inner - 1)
+				local j0, j1 = math.floor(v * MAP_H / inner), math.ceil((v + 1) * MAP_H / inner) - 1
+				for x = 0, tile - 1 do
+					local u = math.min(math.max(x - 1, 0), inner - 1)
+					local i0, i1 = math.floor(u * MAP_W / inner), math.ceil((u + 1) * MAP_W / inner) - 1
+					local sum = 0
+					for j = j0, j1 do
+						for i = i0, i1 do sum = sum + share[j * MAP_W + i] end
+					end
+					out[(y * tile + x) * 4 + 3] = math.floor(255 * sum / ((i1 - i0 + 1) * (j1 - j0 + 1)) + 0.5)
 				end
 			end
 		elseif slice == SLICES - 1 then
